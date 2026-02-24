@@ -29,6 +29,7 @@ logger = logging.getLogger(__name__)
 
 OPEN_AI_INPUT_SAMPLE_RATE: Final[Literal[24000]] = 24000
 OPEN_AI_OUTPUT_SAMPLE_RATE: Final[Literal[24000]] = 24000
+IMAGE_PLACEHOLDER_RESULT: Final[dict[str, str]] = {"status": "Image captured, will be provided next."}
 
 # Cost tracking from usage data (pricing as of Feb 2026 https://openai.com/api/pricing/)
 AUDIO_INPUT_COST_PER_1M = 32.0
@@ -282,7 +283,7 @@ class OpenaiRealtimeHandler(AsyncStreamHandler):
                                 "voice": get_session_voice(),
                             },
                         },
-                        "tools": get_tool_specs(),  # type: ignore[typeddict-item]
+                        "tools": get_tool_specs(has_vision=self.deps.vision_manager is not None),  # type: ignore[typeddict-item]
                         "tool_choice": "auto",
                     },
                 )
@@ -412,10 +413,23 @@ class OpenaiRealtimeHandler(AsyncStreamHandler):
                     try:
                         tool_result = await dispatch_tool_call(tool_name, args_json_str, self.deps)
                         logger.debug("Tool '%s' executed successfully", tool_name)
-                        logger.debug("Tool result: %s", tool_result)
+                        logger.debug("Tool result: %.500s", tool_result)
                     except Exception as e:
                         logger.error("Tool '%s' failed", tool_name)
                         tool_result = {"error": str(e)}
+
+                    # If the tool returned a base64 image, send a lightweight tool result
+                    # and inject the image as a proper user message instead.
+                    is_image_tool = isinstance(tool_result, dict) and "b64_im" in tool_result
+                    if is_image_tool:
+                        b64_im = tool_result["b64_im"]
+                        # see_image_through_camera guarantees str, but guard against future tools
+                        if not isinstance(b64_im, str):
+                            logger.warning("Unexpected type for b64_im: %s", type(b64_im))
+                            b64_im = str(b64_im)
+                        tool_result_for_api = IMAGE_PLACEHOLDER_RESULT
+                    else:
+                        tool_result_for_api = tool_result
 
                     # send the tool result back
                     if isinstance(call_id, str):
@@ -423,7 +437,7 @@ class OpenaiRealtimeHandler(AsyncStreamHandler):
                             item={
                                 "type": "function_call_output",
                                 "call_id": call_id,
-                                "output": json.dumps(tool_result),
+                                "output": json.dumps(tool_result_for_api),
                             },
                         )
 
@@ -431,18 +445,13 @@ class OpenaiRealtimeHandler(AsyncStreamHandler):
                         AdditionalOutputs(
                             {
                                 "role": "assistant",
-                                "content": json.dumps(tool_result),
+                                "content": json.dumps(tool_result_for_api),
                                 "metadata": {"title": f"🛠️ Used tool {tool_name}", "status": "done"},
                             },
                         ),
                     )
 
-                    if tool_name == "camera" and "b64_im" in tool_result:
-                        # use raw base64, don't json.dumps (which adds quotes)
-                        b64_im = tool_result["b64_im"]
-                        if not isinstance(b64_im, str):
-                            logger.warning("Unexpected type for b64_im: %s", type(b64_im))
-                            b64_im = str(b64_im)
+                    if is_image_tool:
                         await self.connection.conversation.item.create(
                             item={
                                 "type": "message",
