@@ -17,6 +17,7 @@ import logging
 from typing import List, Optional
 from pathlib import Path
 
+import numpy as np
 from fastrtc import AdditionalOutputs, audio_to_float32
 from scipy.signal import resample
 
@@ -42,6 +43,7 @@ except Exception:  # pragma: no cover - only loaded when settings_app is used
 
 
 logger = logging.getLogger(__name__)
+PLAYBACK_WARMUP_MS = 50
 
 
 class LocalStream:
@@ -218,6 +220,16 @@ class LocalStream:
             pass
         return None
 
+    def _warm_up_audio_playback(self) -> None:
+        """Prime the playback path with a short silent buffer."""
+        try:
+            output_sample_rate = self._robot.media.get_output_audio_samplerate()
+            warmup_samples = max(1, int(output_sample_rate * PLAYBACK_WARMUP_MS / 1000))
+            self._robot.media.push_audio_sample(np.zeros(warmup_samples, dtype=np.float32))
+            logger.info("Warmed up audio playback with %sms silence", PLAYBACK_WARMUP_MS)
+        except Exception as e:
+            logger.warning("Audio playback warmup skipped: %s", e)
+
     def _init_settings_ui_if_needed(self) -> None:
         """Attach minimal settings UI to the settings app.
 
@@ -252,11 +264,18 @@ class LocalStream:
         def _favicon() -> Response:
             return Response(status_code=204)
 
-        # GET /status -> whether key is set
+        # GET /status -> current backend and whether credentials are required
         @self._settings_app.get("/status")
         def _status() -> JSONResponse:
             has_key = bool(config.OPENAI_API_KEY and str(config.OPENAI_API_KEY).strip())
-            return JSONResponse({"has_key": has_key})
+            credentials_required = config.BACKEND_PROVIDER == "openai"
+            return JSONResponse(
+                {
+                    "backend_provider": config.BACKEND_PROVIDER,
+                    "credentials_required": credentials_required,
+                    "has_key": has_key,
+                }
+            )
 
         # GET /ready -> whether backend finished loading tools
         @self._settings_app.get("/ready")
@@ -312,6 +331,7 @@ class LocalStream:
         Reachy Mini settings server to collect it before starting streams.
         """
         self._stop_event.clear()
+        needs_openai_key = config.BACKEND_PROVIDER == "openai"
 
         # Try to load an existing instance .env first (covers subsequent runs)
         if self._instance_path:
@@ -341,11 +361,10 @@ class LocalStream:
                 pass  # Instance .env loading is optional; continue with defaults
 
         # If key is still missing, try to download one from HuggingFace
-        if not (config.OPENAI_API_KEY and str(config.OPENAI_API_KEY).strip()):
+        if needs_openai_key and not (config.OPENAI_API_KEY and str(config.OPENAI_API_KEY).strip()):
             logger.info("OPENAI_API_KEY not set, attempting to download from HuggingFace...")
             try:
                 from gradio_client import Client
-
                 client = Client("HuggingFaceM4/gradium_setup", verbose=False)
                 key, status = client.predict(api_name="/claim_b_key")
                 if key and key.strip():
@@ -360,7 +379,7 @@ class LocalStream:
         self._init_settings_ui_if_needed()
 
         # If key is still missing -> wait until provided via the settings UI
-        if not (config.OPENAI_API_KEY and str(config.OPENAI_API_KEY).strip()):
+        if needs_openai_key and not (config.OPENAI_API_KEY and str(config.OPENAI_API_KEY).strip()):
             logger.warning("OPENAI_API_KEY not found. Open the app settings page to enter it.")
             # Poll until the key becomes available (set via the settings UI)
             try:
@@ -373,6 +392,7 @@ class LocalStream:
         # Start media after key is set/available
         self._robot.media.start_recording()
         self._robot.media.start_playing()
+        self._warm_up_audio_playback()
         time.sleep(1)  # give some time to the pipelines to start
 
         async def runner() -> None:
@@ -504,10 +524,9 @@ class LocalStream:
                         audio_frame,
                         int(len(audio_frame) * output_sample_rate / input_sample_rate),
                     )
-
                 self._robot.media.push_audio_sample(audio_frame)
 
-            else:
+            elif handler_output is not None:
                 logger.debug("Ignoring output type=%s", type(handler_output).__name__)
 
             await asyncio.sleep(0)  # yield to event loop

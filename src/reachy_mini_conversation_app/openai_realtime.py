@@ -1,14 +1,18 @@
 import json
 import uuid
+import wave
 import base64
 import random
 import asyncio
 import logging
+import time
 from typing import Any, Final, Tuple, Literal, Optional
 from pathlib import Path
 from datetime import datetime
+from urllib.parse import urlsplit, parse_qsl, urlunsplit
 
 import cv2
+import httpx
 import numpy as np
 import gradio as gr
 from openai import AsyncOpenAI
@@ -29,12 +33,9 @@ from openai.resources.realtime.realtime import AsyncRealtimeConnection
 from openai.types.realtime.realtime_audio_formats_param import AudioPCM
 from openai.types.realtime.realtime_audio_input_turn_detection_param import ServerVad
 
-from reachy_mini_conversation_app.config import AVAILABLE_VOICES, config
+from reachy_mini_conversation_app.config import DEFAULT_VOICE, AVAILABLE_VOICES, config
 from reachy_mini_conversation_app.prompts import get_session_voice, get_session_instructions
-from reachy_mini_conversation_app.tools.core_tools import (
-    ToolDependencies,
-    get_tool_specs,
-)
+from reachy_mini_conversation_app.tools.core_tools import ToolDependencies, get_tool_specs
 from reachy_mini_conversation_app.tools.background_tool_manager import (
     ToolCallRoutine,
     ToolNotification,
@@ -44,8 +45,8 @@ from reachy_mini_conversation_app.tools.background_tool_manager import (
 
 logger = logging.getLogger(__name__)
 
-OPEN_AI_INPUT_SAMPLE_RATE: Final[Literal[24000]] = 24000
-OPEN_AI_OUTPUT_SAMPLE_RATE: Final[Literal[24000]] = 24000
+OPENAI_REALTIME_SAMPLE_RATE: Final[int] = 24000
+S2S_REALTIME_SAMPLE_RATE: Final[int] = 16000
 
 # Cost tracking from usage data (pricing as of Feb 2026 https://openai.com/api/pricing/)
 AUDIO_INPUT_COST_PER_1M = 32.0
@@ -55,7 +56,6 @@ TEXT_OUTPUT_COST_PER_1M = 16.0
 IMAGE_INPUT_COST_PER_1M = 5.0
 
 _RESPONSE_DONE_TIMEOUT: Final[float] = 30.0
-
 
 
 class InputTranscriptChunksByItem(BaseModel):
@@ -85,22 +85,19 @@ class OpenaiRealtimeHandler(AsyncStreamHandler):
 
     def __init__(self, deps: ToolDependencies, gradio_mode: bool = False, instance_path: Optional[str] = None):
         """Initialize the handler."""
+        sample_rate = self._get_realtime_sample_rate()
         super().__init__(
             expected_layout="mono",
-            output_sample_rate=OPEN_AI_OUTPUT_SAMPLE_RATE,
-            input_sample_rate=OPEN_AI_INPUT_SAMPLE_RATE,
+            output_sample_rate=sample_rate,
+            input_sample_rate=sample_rate,
         )
-
-        # Override typing of the sample rates to match OpenAI's requirements
-        self.output_sample_rate: Literal[24000] = self.output_sample_rate
-        self.input_sample_rate: Literal[24000] = self.input_sample_rate
 
         self.deps = deps
 
-        # Override type annotations for OpenAI strict typing (only for values used in API)
-        self.output_sample_rate = OPEN_AI_OUTPUT_SAMPLE_RATE
-        self.input_sample_rate = OPEN_AI_INPUT_SAMPLE_RATE
+        self.output_sample_rate = sample_rate
+        self.input_sample_rate = sample_rate
 
+        self.client: AsyncOpenAI
         self.connection: AsyncRealtimeConnection | None = None
         self.output_queue: "asyncio.Queue[Tuple[int, NDArray[np.int16]] | AdditionalOutputs]" = asyncio.Queue()
 
@@ -112,6 +109,7 @@ class OpenaiRealtimeHandler(AsyncStreamHandler):
         # Track how the API key was provided (env vs textbox) and its value
         self._key_source: Literal["env", "textbox"] = "env"
         self._provided_api_key: str | None = None
+        self._realtime_connect_query: dict[str, str] = {}
 
         # Debouncing for partial transcripts
         self.partial_transcript_task: asyncio.Task[None] | None = None
@@ -133,7 +131,121 @@ class OpenaiRealtimeHandler(AsyncStreamHandler):
         self._pending_responses: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
         self._response_done_event: asyncio.Event = asyncio.Event()
         self._response_done_event.set()
+        self._response_started_or_rejected_event: asyncio.Event = asyncio.Event()
         self._last_response_rejected: bool = False
+        self._assistant_audio_dump_enabled = logging.getLogger().isEnabledFor(logging.DEBUG)
+        self._assistant_audio_dump_dir = self._resolve_assistant_audio_dump_dir(instance_path)
+        self._assistant_audio_dump_stream_index = 0
+        self._assistant_audio_dump_current_index: int | None = None
+        self._assistant_audio_dump_chunks: list[bytes] = []
+        self._turn_user_done_at: float | None = None
+        self._turn_response_created_at: float | None = None
+        self._turn_first_audio_at: float | None = None
+
+    @staticmethod
+    def _sanitize_tool_result_for_model(tool_name: str, tool_result: dict[str, Any]) -> dict[str, Any]:
+        """Remove bulky transport-only fields before echoing tool output back to the model."""
+        if tool_name == "camera" and "b64_im" in tool_result:
+            sanitized = dict(tool_result)
+            sanitized.pop("b64_im", None)
+            sanitized["image_attached"] = True
+            return sanitized
+        return tool_result
+
+    @staticmethod
+    def _get_realtime_sample_rate() -> int:
+        """Use backend-native audio rates when possible."""
+        if config.BACKEND_PROVIDER == "speech-to-speech":
+            return S2S_REALTIME_SAMPLE_RATE
+        return OPENAI_REALTIME_SAMPLE_RATE
+
+    def _get_openai_session_audio_rates(self) -> tuple[Literal[24000] | None, Literal[24000] | None]:
+        """Return ``(input_rate, output_rate)`` for the openai realtime session config.
+
+        The OpenAI realtime API mandates 24 kHz or None.  The S2S backend
+        also accepts 24 kHz but performs best at 16 kHz; passing ``None``
+        lets it default to that optimal rate while still satisfying the
+        OpenAI SDK contract (which requires 24 kHz or None). The S2S backend
+        will default to 16 kHz if None is passed.
+
+        OpenAI SDK Server-side contract:
+        https://github.com/openai/openai-python/blob/58184ad545ee2abd98e171ee09766f259d7f38cd/src/openai/types/realtime/realtime_audio_formats.py#L12
+
+        """
+        input_rate: int | None = self.input_sample_rate
+        output_rate: int | None = self.output_sample_rate
+        if config.BACKEND_PROVIDER == "speech-to-speech":
+            if self.input_sample_rate == 16000:
+                input_rate = None
+            if self.output_sample_rate == 16000:
+                output_rate = None
+        s2s_hint = (
+            " To use the S2S backend optimal default rate (16 kHz), use an internal application sample rate of 16 kHz"
+            " and pass None to the OpenAI realtime session config. None will be interpreted by the S2S backend as defaulting to 16 kHz."
+            if config.BACKEND_PROVIDER == "speech-to-speech"
+            else ""
+        )
+        assert input_rate in (24000, None) and output_rate in (24000, None), (
+            f"OpenAI realtime session requires 24 kHz or None, "
+            f"got input_rate={input_rate!r}, output_rate={output_rate!r}.{s2s_hint}"
+        )
+        return input_rate, output_rate # type: ignore[return-value]
+
+    def _mark_activity(self, reason: str) -> None:
+        """Record non-idle conversation activity for the idle timer."""
+        self.last_activity_time = asyncio.get_event_loop().time()
+        logger.debug("last activity time updated to %s (%s)", self.last_activity_time, reason)
+
+    @staticmethod
+    def _resolve_assistant_audio_dump_dir(instance_path: Optional[str]) -> Path:
+        """Store debug assistant PCM dumps in a predictable local directory."""
+        base_dir = Path(instance_path) if instance_path is not None else Path.cwd()
+        return base_dir / "debug_audio" / "assistant_audio"
+
+    def _append_assistant_audio_dump_chunk(self, pcm_chunk: bytes) -> None:
+        """Accumulate raw assistant PCM chunks for debug WAV export."""
+        if not self._assistant_audio_dump_enabled:
+            return
+        if self._assistant_audio_dump_current_index is None:
+            self._assistant_audio_dump_stream_index += 1
+            self._assistant_audio_dump_current_index = self._assistant_audio_dump_stream_index
+        self._assistant_audio_dump_chunks.append(pcm_chunk)
+
+    def _flush_assistant_audio_dump(self, reason: str) -> None:
+        """Write the accumulated assistant PCM stream to a mono 16-bit WAV file."""
+        if not self._assistant_audio_dump_enabled:
+            return
+
+        stream_index = self._assistant_audio_dump_current_index
+        chunks = self._assistant_audio_dump_chunks
+        self._assistant_audio_dump_current_index = None
+        self._assistant_audio_dump_chunks = []
+
+        if stream_index is None or not chunks:
+            return
+
+        self._assistant_audio_dump_dir.mkdir(parents=True, exist_ok=True)
+        timestamp = datetime.utcnow().strftime("%Y%m%dT%H%M%S_%fZ")
+        provider = config.BACKEND_PROVIDER.replace("-", "_")
+        file_path = (
+            self._assistant_audio_dump_dir
+            / f"{timestamp}_{provider}_stream{stream_index:03d}_{self.output_sample_rate}hz_{reason}.wav"
+        )
+        pcm_bytes = b"".join(chunks)
+
+        with wave.open(str(file_path), "wb") as wav_file:
+            wav_file.setnchannels(1)
+            wav_file.setsampwidth(2)
+            wav_file.setframerate(self.output_sample_rate)
+            wav_file.writeframes(pcm_bytes)
+
+        logger.debug(
+            "Saved assistant audio dump: path=%s samples=%d duration_ms=%.1f reason=%s",
+            file_path,
+            len(pcm_bytes) // 2,
+            1000.0 * (len(pcm_bytes) // 2) / self.output_sample_rate,
+            reason,
+        )
 
     def copy(self) -> "OpenaiRealtimeHandler":
         """Create a copy of the handler."""
@@ -160,7 +272,7 @@ class OpenaiRealtimeHandler(AsyncStreamHandler):
 
             try:
                 instructions = get_session_instructions()
-                voice = get_session_voice()
+                voice = get_session_voice(default=DEFAULT_VOICE)
             except BaseException as e:  # catch SystemExit from prompt loader without crashing
                 logger.error("Failed to resolve personality content: %s", e)
                 return f"Failed to apply personality: {e}"
@@ -216,7 +328,7 @@ class OpenaiRealtimeHandler(AsyncStreamHandler):
     async def start_up(self) -> None:
         """Start the handler with minimal retries on unexpected websocket closure."""
         openai_api_key = config.OPENAI_API_KEY
-        if self.gradio_mode and not openai_api_key:
+        if self.gradio_mode and config.BACKEND_PROVIDER == "openai" and not openai_api_key:
             # api key was not found in .env or in the environment variables
             await self.wait_for_args()  # type: ignore[no-untyped-call]
             args = list(self.latest_args)
@@ -227,15 +339,7 @@ class OpenaiRealtimeHandler(AsyncStreamHandler):
                 self._provided_api_key = textbox_api_key
             else:
                 openai_api_key = config.OPENAI_API_KEY
-        else:
-            if not openai_api_key or not openai_api_key.strip():
-                # In headless console mode, LocalStream now blocks startup until the key is provided.
-                # However, unit tests may invoke this handler directly with a stubbed client.
-                # To keep tests hermetic without requiring a real key, fall back to a placeholder.
-                logger.warning("OPENAI_API_KEY missing. Proceeding with a placeholder (tests/offline).")
-                openai_api_key = "DUMMY"
-
-        self.client = AsyncOpenAI(api_key=openai_api_key)
+        self.client = await self._build_realtime_client(api_key=openai_api_key)
 
         max_attempts = 3
         for attempt in range(1, max_attempts + 1):
@@ -247,6 +351,8 @@ class OpenaiRealtimeHandler(AsyncStreamHandler):
                 # Abrupt close (e.g., "no close frame received or sent") → retry
                 logger.warning("Realtime websocket closed unexpectedly (attempt %d/%d): %s", attempt, max_attempts, e)
                 if attempt < max_attempts:
+                    if config.BACKEND_PROVIDER == "speech-to-speech":
+                        self.client = await self._build_realtime_client()
                     # exponential backoff with jitter
                     base_delay = 2 ** (attempt - 1)  # 1s, 2s, 4s, 8s, etc.
                     jitter = random.uniform(0, 0.5)
@@ -287,6 +393,8 @@ class OpenaiRealtimeHandler(AsyncStreamHandler):
                 self._connected_event.clear()
             except Exception:
                 pass
+            if config.BACKEND_PROVIDER == "speech-to-speech":
+                self.client = await self._build_realtime_client()
             asyncio.create_task(self._run_realtime_session(), name="openai-realtime-restart")
             try:
                 await asyncio.wait_for(self._connected_event.wait(), timeout=5.0)
@@ -335,6 +443,7 @@ class OpenaiRealtimeHandler(AsyncStreamHandler):
                     break
 
                 self._last_response_rejected = False
+                self._response_started_or_rejected_event.clear()
                 try:
                     await self.connection.response.create(**kwargs)
                 except Exception as e:
@@ -343,11 +452,12 @@ class OpenaiRealtimeHandler(AsyncStreamHandler):
                     break
 
                 try:
-                    await asyncio.wait_for(self._response_done_event.wait(), timeout=_RESPONSE_DONE_TIMEOUT)
+                    await asyncio.wait_for(
+                        self._response_started_or_rejected_event.wait(),
+                        timeout=5.0,
+                    )
                 except asyncio.TimeoutError:
-                    logger.debug("Timed out waiting for response.done; assuming response completed")
-                    self._response_done_event.set()
-                    break
+                    logger.debug("Timed out waiting for response.created/error after response.create")
 
                 # Check if we were rejected
                 if self._last_response_rejected:
@@ -358,6 +468,13 @@ class OpenaiRealtimeHandler(AsyncStreamHandler):
                     logger.debug("response.create was rejected; retrying (%d/%d)", attempts, max_retries)
                     continue
 
+                try:
+                    await asyncio.wait_for(self._response_done_event.wait(), timeout=_RESPONSE_DONE_TIMEOUT)
+                except asyncio.TimeoutError:
+                    logger.debug("Timed out waiting for response.done; assuming response completed")
+                    self._response_done_event.set()
+                    break
+
                 sent = True
 
     async def _handle_tool_result(self, bg_tool: ToolNotification) -> None:
@@ -365,16 +482,23 @@ class OpenaiRealtimeHandler(AsyncStreamHandler):
         if bg_tool.error is not None:
             logger.error("Tool '%s' (id=%s) failed with error: %s", bg_tool.tool_name, bg_tool.id, bg_tool.error)
             tool_result = {"error": bg_tool.error}
+            tool_result_for_model = tool_result
         elif bg_tool.result is not None:
             tool_result = bg_tool.result
+            tool_result_for_model = (
+                self._sanitize_tool_result_for_model(bg_tool.tool_name, tool_result)
+                if isinstance(tool_result, dict)
+                else tool_result
+            )
             logger.info(
                 "Tool '%s' (id=%s) executed successfully.",
                 bg_tool.tool_name, bg_tool.id,
             )
-            logger.debug("Tool '%s' full result: %s", bg_tool.tool_name, tool_result)
+            logger.debug("Tool '%s' model-visible result: %s", bg_tool.tool_name, tool_result_for_model)
         else:
             logger.warning("Tool '%s' (id=%s) returned no result and no error", bg_tool.tool_name, bg_tool.id)
             tool_result = {"error": "No result returned from tool execution"}
+            tool_result_for_model = tool_result
 
         # Connection may have closed while tool was running
         if not self.connection:
@@ -382,13 +506,14 @@ class OpenaiRealtimeHandler(AsyncStreamHandler):
             return
 
         try:
+            self._mark_activity("tool_result_ready")
             # TODO: refactor this since it's repeated here, in the camera branch below, and in send_idle_signal
             if isinstance(bg_tool.id, str):
                 await self.connection.conversation.item.create(
                     item={
                         "type": "function_call_output",
                         "call_id": bg_tool.id,
-                        "output": json.dumps(tool_result),
+                        "output": json.dumps(tool_result_for_model),
                     },
                 )
 
@@ -396,7 +521,7 @@ class OpenaiRealtimeHandler(AsyncStreamHandler):
                 AdditionalOutputs(
                     {
                         "role": "assistant",
-                        "content": json.dumps(tool_result),
+                        "content": json.dumps(tool_result_for_model),
                         # Gradio UI metadata.status accept only "pending" and "done". Do not accept bg.tool.status values.
                         "metadata": {
                             "title": f"🛠️ Used tool {bg_tool.tool_name}",
@@ -412,6 +537,11 @@ class OpenaiRealtimeHandler(AsyncStreamHandler):
                 if not isinstance(b64_im, str):
                     logger.warning("Unexpected type for b64_im: %s", type(b64_im))
                     b64_im = str(b64_im)
+                image_width = tool_result.get("image_width")
+                image_height = tool_result.get("image_height")
+                jpeg_bytes = tool_result.get("jpeg_bytes")
+                if not isinstance(jpeg_bytes, int):
+                    jpeg_bytes = (len(b64_im) * 3) // 4
                 await self.connection.conversation.item.create(
                     item={
                         "type": "message",
@@ -424,7 +554,18 @@ class OpenaiRealtimeHandler(AsyncStreamHandler):
                         ],
                     },
                 )
-                logger.info("Added camera image to conversation")
+                if isinstance(image_width, int) and isinstance(image_height, int):
+                    logger.info(
+                        "Added camera image to conversation frame=%sx%s jpeg_bytes=%s",
+                        image_width,
+                        image_height,
+                        jpeg_bytes,
+                    )
+                else:
+                    logger.info(
+                        "Added camera image to conversation jpeg_bytes=%s",
+                        jpeg_bytes,
+                    )
 
                 if self.deps.camera_worker is not None:
                     np_img = self.deps.camera_worker.get_latest_frame()
@@ -460,20 +601,24 @@ class OpenaiRealtimeHandler(AsyncStreamHandler):
 
     async def _run_realtime_session(self) -> None:
         """Establish and manage a single realtime session."""
-        async with self.client.realtime.connect(model=config.MODEL_NAME) as conn:
+        input_rate, output_rate = self._get_openai_session_audio_rates()
+        async with self.client.realtime.connect(
+            model=config.OPENAI_MODEL_NAME,
+            extra_query=self._realtime_connect_query,
+        ) as conn:
             try:
                 session_config = RealtimeSessionCreateRequestParam(
                     type="realtime",
                     instructions=get_session_instructions(),
                     audio=RealtimeAudioConfigParam(
                         input=RealtimeAudioConfigInputParam(
-                            format=AudioPCM(type="audio/pcm", rate=self.input_sample_rate),
+                            format=AudioPCM(type="audio/pcm", rate=input_rate), # type: ignore[typeddict-item]
                             transcription=AudioTranscriptionParam(model="gpt-4o-transcribe", language="en"),
                             turn_detection=ServerVad(type="server_vad", interrupt_response=True),
                         ),
                         output=RealtimeAudioConfigOutputParam(
-                            format=AudioPCM(type="audio/pcm", rate=self.output_sample_rate),
-                            voice=get_session_voice(),
+                            format=AudioPCM(type="audio/pcm", rate=output_rate), # type: ignore[typeddict-item]
+                            voice=get_session_voice(default=DEFAULT_VOICE),
                         ),
                     ),
                     tools=get_tool_specs(), # type: ignore[typeddict-item]
@@ -483,7 +628,7 @@ class OpenaiRealtimeHandler(AsyncStreamHandler):
                 logger.info(
                     "Realtime session initialized with profile=%r voice=%r",
                     getattr(config, "REACHY_MINI_CUSTOM_PROFILE", None),
-                    get_session_voice(),
+                    get_session_voice(default=DEFAULT_VOICE),
                 )
                 # If we reached here, the session update succeeded which implies the API key worked.
                 # Persist the key to a newly created .env (copied from .env.example) if needed.
@@ -518,6 +663,11 @@ class OpenaiRealtimeHandler(AsyncStreamHandler):
                 async for event in self.connection:
                     logger.debug(f"OpenAI event: {event.type}")
                     if event.type == "input_audio_buffer.speech_started":
+                        self._flush_assistant_audio_dump("interrupted")
+                        self._mark_activity("user_speech_started")
+                        self._turn_user_done_at = None
+                        self._turn_response_created_at = None
+                        self._turn_first_audio_at = None
                         if hasattr(self, "_clear_queue") and callable(self._clear_queue):
                             self._clear_queue()
                         if self.deps.head_wobbler is not None:
@@ -526,6 +676,7 @@ class OpenaiRealtimeHandler(AsyncStreamHandler):
                         logger.debug("User speech started")
 
                     if event.type == "input_audio_buffer.speech_stopped":
+                        self._mark_activity("user_speech_stopped")
                         self.deps.movement_manager.set_listening(False)
                         logger.debug("User speech stopped - server will auto-commit with VAD")
 
@@ -533,12 +684,20 @@ class OpenaiRealtimeHandler(AsyncStreamHandler):
                         logger.debug("response completed")
 
                     if event.type == "response.created":
+                        self._flush_assistant_audio_dump("orphaned")
+                        self._mark_activity("response_created")
                         self._response_done_event.clear()
+                        self._response_started_or_rejected_event.set()
+                        if self._turn_user_done_at is not None and self._turn_response_created_at is None:
+                            self._turn_response_created_at = time.perf_counter()
+                            delta_ms = (self._turn_response_created_at - self._turn_user_done_at) * 1000
+                            logger.info("Turn latency: response.created %.0f ms after user transcript", delta_ms)
                         logger.debug("Response created (active)")
 
                     if event.type == "response.done":
                         # Doesn't mean the audio is done playing
                         self._response_done_event.set()
+                        self.is_idle_tool_call = False
                         logger.debug("Response done")
 
                         response = getattr(event, "response", None)
@@ -551,6 +710,7 @@ class OpenaiRealtimeHandler(AsyncStreamHandler):
                             logger.warning("No usage data available for cost tracking")
 
                     if event.type == "conversation.item.input_audio_transcription.delta":
+                        self._mark_activity("user_transcription_delta")
                         logger.debug(f"User partial transcript: {event.delta}")
 
                         item_id = event.item_id
@@ -561,8 +721,10 @@ class OpenaiRealtimeHandler(AsyncStreamHandler):
                             input_transcript.item_id = item_id
                             input_transcript.deltas = [delta]
                         else:
-                            input_transcript.deltas.append(delta)
+                            # speech-to-speech currently sends partial snapshots, not suffix-only deltas
+                            input_transcript.deltas = [delta]
 
+                        current_partial = "".join(input_transcript.deltas)
                         sequence_counter = len(input_transcript.deltas) - 1
 
                         # Cancel previous debounce task if it exists
@@ -575,12 +737,16 @@ class OpenaiRealtimeHandler(AsyncStreamHandler):
 
                         # Start new debounce timer with the last delta
                         self.partial_transcript_task = asyncio.create_task(
-                            self._emit_debounced_partial("".join(input_transcript.deltas), item_id, sequence_counter)
+                            self._emit_debounced_partial(current_partial, item_id, sequence_counter)
                         )
 
                     # Handle completed transcription (user finished speaking)
                     if event.type == "conversation.item.input_audio_transcription.completed":
+                        self._mark_activity("user_transcription_completed")
                         logger.debug(f"User transcript: {event.transcript}")
+                        self._turn_user_done_at = time.perf_counter()
+                        self._turn_response_created_at = None
+                        self._turn_first_audio_at = None
 
                         # Cancel any pending partial emission
                         if self.partial_transcript_task and not self.partial_transcript_task.done():
@@ -594,24 +760,34 @@ class OpenaiRealtimeHandler(AsyncStreamHandler):
 
                     # Handle assistant transcription
                     if event.type == "response.output_audio_transcript.done":
+                        self._mark_activity("assistant_transcript_done")
                         logger.debug(f"Assistant transcript: {event.transcript}")
                         await self.output_queue.put(AdditionalOutputs({"role": "assistant", "content": event.transcript}))
 
                     # Handle audio delta
                     if event.type == "response.output_audio.delta":
+                        decoded_pcm_bytes = base64.b64decode(event.delta)
+                        self._append_assistant_audio_dump_chunk(decoded_pcm_bytes)
+                        decoded_pcm = np.frombuffer(decoded_pcm_bytes, dtype=np.int16).reshape(1, -1)
                         if self.deps.head_wobbler is not None:
-                            self.deps.head_wobbler.feed(event.delta)
-                        self.last_activity_time = asyncio.get_event_loop().time()
-                        logger.debug("last activity time updated to %s", self.last_activity_time)
+                            self.deps.head_wobbler.feed(event.delta, sample_rate=self.output_sample_rate)
+                        self._mark_activity("assistant_audio_delta")
+                        if self._turn_user_done_at is not None and self._turn_first_audio_at is None:
+                            self._turn_first_audio_at = time.perf_counter()
+                            delta_ms = (self._turn_first_audio_at - self._turn_user_done_at) * 1000
+                            logger.info("Turn latency: first audio delta %.0f ms after user transcript", delta_ms)
                         await self.output_queue.put(
                             (
                                 self.output_sample_rate,
-                                np.frombuffer(base64.b64decode(event.delta), dtype=np.int16).reshape(1, -1),
+                                decoded_pcm,
                             ),
                         )
+                    if event.type == "response.output_audio.done":
+                        self._flush_assistant_audio_dump("complete")
 
                     # ---- tool-calling plumbing ----
                     if event.type == "response.function_call_arguments.done":
+                        self._mark_activity("tool_call_received")
                         tool_name = getattr(event, "name", None)
                         args_json_str = getattr(event, "arguments", None)
                         call_id: str = str(getattr(event, "call_id", uuid.uuid4()))
@@ -648,9 +824,7 @@ class OpenaiRealtimeHandler(AsyncStreamHandler):
                                 },
                             ),
                         )
-
-                        if self.is_idle_tool_call:
-                            self.is_idle_tool_call = False
+                        logger.info(f"{tool_name} is_idle_tool_call: {self.is_idle_tool_call}")
 
                         logger.info("Started background tool: %s (id=%s, call_id=%s)", tool_name, bg_tool.tool_id, call_id)
 
@@ -658,15 +832,17 @@ class OpenaiRealtimeHandler(AsyncStreamHandler):
                     if event.type == "error":
                         err = getattr(event, "error", None)
                         msg = getattr(err, "message", str(err) if err else "unknown error")
-                        code = getattr(err, "code", "")
+                        code = getattr(err, "code", "") or getattr(err, "type", "")
 
                         if code == "conversation_already_has_active_response":
                             # response.create was rejected.  The sender worker
                             # is waiting on _response_done_event; when the active
                             # response finishes it will wake up and see this flag.
                             self._last_response_rejected = True
+                            self._response_started_or_rejected_event.set()
                             logger.debug("response.create rejected; worker will retry after active response finishes")
                         else:
+                            self._response_started_or_rejected_event.set()
                             logger.error("Realtime error [%s]: %s (raw=%s)", code, msg, err)
 
                         # Only show user-facing errors, not internal state errors
@@ -685,6 +861,7 @@ class OpenaiRealtimeHandler(AsyncStreamHandler):
 
                 # Stop background tool manager tasks (listener + cleanup) in all patus.
                 await self.tool_manager.shutdown()
+                self._flush_assistant_audio_dump("session_end")
 
     # Microphone receive
     async def receive(self, frame: Tuple[int, NDArray[np.int16]]) -> None:
@@ -734,7 +911,7 @@ class OpenaiRealtimeHandler(AsyncStreamHandler):
 
         # Handle idle
         idle_duration = asyncio.get_event_loop().time() - self.last_activity_time
-        if idle_duration > 15.0 and self.deps.movement_manager.is_idle():
+        if idle_duration > 180.0 and self._response_done_event.is_set() and self.deps.movement_manager.is_idle():
             try:
                 await self.send_idle_signal(idle_duration)
             except Exception as e:
@@ -749,6 +926,7 @@ class OpenaiRealtimeHandler(AsyncStreamHandler):
         """Shutdown the handler."""
         # Unblock the response sender worker so it can exit
         self._response_done_event.set()
+        self._flush_assistant_audio_dump("shutdown")
 
         # Stop background tool manager tasks (listener + cleanup)
         await self.tool_manager.shutdown()
@@ -795,7 +973,7 @@ class OpenaiRealtimeHandler(AsyncStreamHandler):
         fallback = list(AVAILABLE_VOICES)
         try:
             # Best effort discovery; safe-guarded for unexpected shapes
-            model = await self.client.models.retrieve(config.MODEL_NAME)
+            model = await self.client.models.retrieve(config.OPENAI_MODEL_NAME)
             # Try common serialization paths
             raw = None
             for attr in ("model_dump", "to_dict"):
@@ -837,11 +1015,51 @@ class OpenaiRealtimeHandler(AsyncStreamHandler):
                 _collect(raw)
             # Ensure default present and stable order
             voices = sorted(candidates) if candidates else fallback
-            if "cedar" not in voices:
-                voices = ["cedar", *[v for v in voices if v != "cedar"]]
+            if DEFAULT_VOICE not in voices:
+                voices = [DEFAULT_VOICE, *[v for v in voices if v != DEFAULT_VOICE]]
             return voices
         except Exception:
             return fallback
+
+    async def _build_realtime_client(self, api_key: str | None = None) -> AsyncOpenAI:
+        """Build the realtime SDK client, optionally via the s2s session allocator."""
+        resolved_api_key = (api_key or self._provided_api_key or config.OPENAI_API_KEY or "").strip()
+        if config.BACKEND_PROVIDER == "openai":
+            self._realtime_connect_query = {}
+            if not resolved_api_key:
+                # In headless console mode, LocalStream now blocks startup until the key is provided.
+                # However, unit tests may invoke this handler directly with a stubbed client.
+                # To keep tests hermetic without requiring a real key, fall back to a placeholder.
+                logger.warning("OPENAI_API_KEY missing. Proceeding with a placeholder (tests/offline).")
+                resolved_api_key = "DUMMY"
+            return AsyncOpenAI(api_key=resolved_api_key)
+
+        session_url = getattr(config, "S2S_REALTIME_SESSION_URL", None)
+        if not session_url:
+            raise RuntimeError("S2S_REALTIME_SESSION_URL must be set when BACKEND_PROVIDER=speech-to-speech")
+
+        async with httpx.AsyncClient(timeout=10.0) as http_client:
+            response = await http_client.post(session_url)
+            response.raise_for_status()
+            payload = response.json()
+
+        connect_url = payload.get("connect_url")
+        if not isinstance(connect_url, str) or not connect_url:
+            raise RuntimeError(f"Session allocator response did not contain a valid connect_url: {payload!r}")
+
+        parsed = urlsplit(connect_url)
+        path = parsed.path.rstrip("/")
+        if not path.endswith("/realtime"):
+            raise ValueError(f"Expected realtime connect URL ending with /realtime, got: {connect_url}")
+
+        base_path = path[: -len("/realtime")]
+        logger.info("Allocated realtime session %s", payload.get("session_id") or "<unknown>")
+        self._realtime_connect_query = dict(parse_qsl(parsed.query, keep_blank_values=True))
+        return AsyncOpenAI(
+            api_key=resolved_api_key or "DUMMY",
+            base_url=urlunsplit(("https" if parsed.scheme == "wss" else "http", parsed.netloc, base_path, "", "")),
+            websocket_base_url=urlunsplit((parsed.scheme, parsed.netloc, base_path, "", "")),
+        )
 
     async def send_idle_signal(self, idle_duration: float) -> None:
         """Send an idle signal to the openai server."""
